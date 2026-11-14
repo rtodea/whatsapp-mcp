@@ -13,7 +13,8 @@ from whatsapp import (
     send_message as whatsapp_send_message,
     send_file as whatsapp_send_file,
     send_audio_message as whatsapp_audio_voice_message,
-    download_media as whatsapp_download_media
+    download_media as whatsapp_download_media,
+    get_group_info as whatsapp_get_group_info
 )
 
 # Initialize FastMCP server
@@ -233,6 +234,19 @@ def send_audio_message(recipient: str, media_path: str) -> Dict[str, Any]:
         "success": success,
         "message": status_message
     }
+
+@mcp.tool()
+def get_group_info(group_jid: str) -> Dict[str, Any]:
+    """Get a WhatsApp group's name and its full participant list (read-only).
+
+    Args:
+        group_jid: The JID of the group, e.g. "123456789012345678@g.us"
+
+    Returns:
+        A dictionary with success, name, participant_count and participants; each
+        participant has jid, phone, lid, name (from contacts), push_name, is_admin.
+    """
+    return whatsapp_get_group_info(group_jid)
 
 @mcp.tool()
 def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:

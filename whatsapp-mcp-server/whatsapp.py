@@ -771,3 +771,15 @@ def download_media(message_id: str, chat_jid: str) -> Optional[str]:
     except Exception as e:
         print(f"Unexpected error: {str(e)}")
         return None
+
+
+def get_group_info(group_jid: str) -> dict:
+    """Ask the bridge for a group's live metadata and participant list."""
+    try:
+        response = requests.get(f"{WHATSAPP_API_BASE_URL}/group_info", params={"jid": group_jid}, timeout=40)
+        try:
+            return response.json()
+        except ValueError:
+            return {"success": False, "message": f"Error: HTTP {response.status_code} - {response.text}"}
+    except requests.RequestException as e:
+        return {"success": False, "message": f"Request error: {str(e)}"}

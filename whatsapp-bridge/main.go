@@ -775,6 +775,85 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		})
 	})
 
+	// Handler for listing a group's participants: GET /api/group_info?jid=<id>@g.us
+	// Read-only. Asks WhatsApp for the live group metadata and resolves each
+	// participant's name from the local contact store.
+	http.HandleFunc("/api/group_info", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fail := func(code int, msg string) {
+			w.WriteHeader(code)
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": msg})
+		}
+		jid, err := types.ParseJID(r.URL.Query().Get("jid"))
+		if err != nil || jid.Server != types.GroupServer {
+			fail(http.StatusBadRequest, "jid must be a group JID (<id>@g.us)")
+			return
+		}
+		if !client.IsConnected() {
+			fail(http.StatusServiceUnavailable, "Not connected to WhatsApp")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		info, err := client.GetGroupInfo(ctx, jid)
+		if err != nil {
+			fail(http.StatusBadGateway, fmt.Sprintf("GetGroupInfo failed: %v", err))
+			return
+		}
+		type participant struct {
+			JID          string `json:"jid"`
+			Phone        string `json:"phone,omitempty"`
+			LID          string `json:"lid,omitempty"`
+			Name         string `json:"name,omitempty"`
+			PushName     string `json:"push_name,omitempty"`
+			IsAdmin      bool   `json:"is_admin"`
+			IsSuperAdmin bool   `json:"is_super_admin"`
+		}
+		participants := make([]participant, 0, len(info.Participants))
+		for _, gp := range info.Participants {
+			p := participant{JID: gp.JID.String(), IsAdmin: gp.IsAdmin, IsSuperAdmin: gp.IsSuperAdmin}
+			if !gp.PhoneNumber.IsEmpty() {
+				p.Phone = gp.PhoneNumber.User
+			}
+			if !gp.LID.IsEmpty() {
+				p.LID = gp.LID.User
+			}
+			for _, cj := range []types.JID{gp.PhoneNumber, gp.LID, gp.JID} {
+				if cj.IsEmpty() {
+					continue
+				}
+				c, err := client.Store.Contacts.GetContact(ctx, cj.ToNonAD())
+				if err != nil || !c.Found {
+					continue
+				}
+				if p.Name == "" {
+					if c.FullName != "" {
+						p.Name = c.FullName
+					} else if c.BusinessName != "" {
+						p.Name = c.BusinessName
+					}
+				}
+				if p.PushName == "" {
+					p.PushName = c.PushName
+				}
+			}
+			participants = append(participants, p)
+		}
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success":           true,
+			"jid":               info.JID.String(),
+			"name":              info.Name,
+			"topic":             info.Topic,
+			"created":           info.GroupCreated,
+			"participant_count": len(participants),
+			"participants":      participants,
+		})
+	})
+
 	// Start the server
 	// Loopback only. The REST API has NO authentication and /api/send can send
 	// WhatsApp messages as this account, so it must never be exposed on a routable
