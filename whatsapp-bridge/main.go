@@ -854,6 +854,105 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		})
 	})
 
+	// Handler for media that the server no longer has:
+	//   POST /api/media_retry  {"chat_jid":"...","message_id":"..."}
+	// The server deletes media after some days, and /api/download then fails with
+	// 403 or 404. This asks the phone to upload the file again. On success the new
+	// address is stored, and /api/download works for the message. The phone must be
+	// online and must still have the file.
+	http.HandleFunc("/api/media_retry", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fail := func(code int, msg string) {
+			w.WriteHeader(code)
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": msg})
+		}
+		var req struct {
+			ChatJID   string `json:"chat_jid"`
+			MessageID string `json:"message_id"`
+			// The phone can know the chat by another address (the phone number and
+			// not the @lid). When given, the phone is asked with this one.
+			AskAs string `json:"ask_as"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			fail(http.StatusBadRequest, "Invalid request format")
+			return
+		}
+		askAs := req.AskAs
+		if askAs == "" {
+			askAs = req.ChatJID
+		}
+		chatJID, err := types.ParseJID(askAs)
+		if err != nil {
+			fail(http.StatusBadRequest, "chat_jid is not a valid JID")
+			return
+		}
+		var sender string
+		var isFromMe bool
+		var mediaKey []byte
+		err = messageStore.db.QueryRow(
+			"SELECT sender, is_from_me, media_key FROM messages WHERE id = ? AND chat_jid = ?",
+			req.MessageID, req.ChatJID,
+		).Scan(&sender, &isFromMe, &mediaKey)
+		if err != nil || len(mediaKey) == 0 {
+			fail(http.StatusNotFound, "no media message with this id in this chat")
+			return
+		}
+		info := &types.MessageInfo{ID: req.MessageID}
+		info.Chat = chatJID
+		info.IsFromMe = isFromMe
+		info.IsGroup = chatJID.Server == types.GroupServer
+		if info.IsGroup {
+			senderJID, err := types.ParseJID(sender)
+			if err != nil || senderJID.User == "" {
+				senderJID = types.NewJID(sender, types.DefaultUserServer)
+			}
+			info.Sender = senderJID
+		} else {
+			info.Sender = chatJID
+		}
+
+		answers := make(chan *events.MediaRetry, 1)
+		handlerID := client.AddEventHandler(func(evt interface{}) {
+			if retry, ok := evt.(*events.MediaRetry); ok && retry.MessageID == req.MessageID {
+				select {
+				case answers <- retry:
+				default:
+				}
+			}
+		})
+		defer client.RemoveEventHandler(handlerID)
+
+		if err := client.SendMediaRetryReceipt(r.Context(), info, mediaKey); err != nil {
+			fail(http.StatusBadGateway, fmt.Sprintf("the request was not sent: %v", err))
+			return
+		}
+		select {
+		case retry := <-answers:
+			data, err := whatsmeow.DecryptMediaRetryNotification(retry, mediaKey)
+			if err != nil {
+				fail(http.StatusBadGateway, fmt.Sprintf("the phone answered with an error: %v", err))
+				return
+			}
+			if data.GetDirectPath() == "" {
+				fail(http.StatusBadGateway, fmt.Sprintf("the phone did not upload the file: %s", data.GetResult().String()))
+				return
+			}
+			url := "https://mmg.whatsapp.net" + data.GetDirectPath()
+			if _, err := messageStore.db.Exec("UPDATE messages SET url = ? WHERE id = ? AND chat_jid = ?", url, req.MessageID, req.ChatJID); err != nil {
+				fail(http.StatusInternalServerError, fmt.Sprintf("the new address was not stored: %v", err))
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "message": "the phone uploaded the file again; /api/download works now", "result": data.GetResult().String()})
+		case <-time.After(90 * time.Second):
+			fail(http.StatusGatewayTimeout, "no answer from the phone in 90 seconds: it is offline or asleep")
+		case <-r.Context().Done():
+		}
+	})
+
 	// Start the server
 	// Loopback only. The REST API has NO authentication and /api/send can send
 	// WhatsApp messages as this account, so it must never be exposed on a routable
